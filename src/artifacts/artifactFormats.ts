@@ -63,6 +63,8 @@ import { NtfsMftArtifactReader } from "./NtfsMftArtifactReader.js";
 import { AuditdLogArtifactReader } from "./AuditdLogArtifactReader.js";
 import { KubernetesAuditLogArtifactReader } from "./KubernetesAuditLogArtifactReader.js";
 import { AndroidOtaPayloadArtifactReader } from "./AndroidOtaPayloadArtifactReader.js";
+import { AndroidSuperImageArtifactReader } from "./AndroidSuperImageArtifactReader.js";
+import { ANDROID_SUPER_INVENTORY_SCOPE } from "../domain/firmware/androidSuperImage.js";
 import { SystemdJournalArtifactReader } from "./SystemdJournalArtifactReader.js";
 import { AndroidSparseImageArtifactReader } from "./AndroidSparseImageArtifactReader.js";
 import { UbiImageArtifactReader } from "./UbiImageArtifactReader.js";
@@ -223,6 +225,7 @@ const zipDescriptor = (id: ZipPackageFormat) =>
         undefined,
         sourceOf(options),
         options.readerLimits?.expanded_bytes,
+        options.readerLimits?.zip.member_count,
       ),
   );
 
@@ -601,6 +604,18 @@ const NON_ZIP_FORMATS = {
         sourceOf(options),
         options.readerLimits?.android_sparse_image,
         options.readerLimits?.expanded_bytes,
+      ),
+  }),
+  "android-super-image": container("android-super-image", {
+    roleContainer: true,
+    retainClassifiedSource: true,
+    absentInventory: "unavailable",
+    readerLimitation: ANDROID_SUPER_INVENTORY_SCOPE,
+    createReader: (path, options) =>
+      new AndroidSuperImageArtifactReader(
+        path,
+        sourceOf(options),
+        options.readerLimits?.android_super_image,
       ),
   }),
   "ubi-image": container("ubi-image", {
