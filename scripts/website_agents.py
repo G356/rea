@@ -14,10 +14,10 @@ from markdownify import MarkdownConverter
 import yaml
 
 from website import (
-    NOTES_FIXTURES, SITE_ORIGIN, available_markdown_sidecar, indexable_pages,
-    page_route, page_url, write_download_member,
+    NOTES_FIXTURES, SITE_ORIGIN, SOCIAL_FIGURES, available_markdown_sidecar, indexable_pages,
+    page_route, page_url, social_image_path, write_download_member,
 )
-from website_references import URL_EDGE_SPACE
+from website_references import URL_EDGE_SPACE, valid_html_id
 
 
 PUBLIC_SKILL_NAME = "reverse-engineer-anything"
@@ -27,6 +27,16 @@ SKILL_INDEX_PATH = f"{DISCOVERY_DIRECTORY}/index.json"
 AI_CATALOG_PATH = ".well-known/ai-catalog.json"
 ARD_PATH = ".well-known/ard.json"
 DISCOVERY_PATHS = (SKILL_ARCHIVE_PATH, SKILL_INDEX_PATH, AI_CATALOG_PATH, ARD_PATH)
+
+
+SITEMAP_PATH = "sitemap.xml"
+NOTES_DOWNLOAD_PATH = "examples/notes-example.zip"
+
+
+def generated_asset_paths():
+    images = {social_image_path(route) for route in SOCIAL_FIGURES}
+    images.update(("favicon.ico", "assets/rea-social-card.png"))
+    return (SITEMAP_PATH, NOTES_DOWNLOAD_PATH, *DISCOVERY_PATHS, *sorted(images))
 
 
 def write_json(path, value):
@@ -42,6 +52,10 @@ def escape_markdown_label(text):
     return re.sub(r"([\\\[\]])", r"\\\1", text)
 
 
+def escape_dash_lines(text):
+    return re.sub(r"^([ \t]*)(?=-(?:[ \t]*-){2,}[ \t]*$)", r"\1\\", text, flags=re.MULTILINE)
+
+
 class ReadingMarkdown(MarkdownConverter):
     def escape(self, text, parent_tags):
         if text and ("\\" in text or "[" in text or "]" in text):
@@ -55,13 +69,43 @@ class ReadingMarkdown(MarkdownConverter):
         if parent_tags.isdisjoint(("h1", "h2", "h3", "h4", "h5", "h6")):
             text = re.sub(r"^([ \t]*)([0-9]{1,9}[.)]|[+-])(?=[ \t]|$)",
                           lambda m: m[1] + m[2][:-1] + "\\" + m[2][-1], text, flags=re.MULTILINE)
+            if "p" not in parent_tags:
+                text = escape_dash_lines(text)
         return text.replace("<", "&lt;")
+
+    def convert_p(self, el, text, parent_tags):
+        if "_inline" not in parent_tags:
+            text = escape_dash_lines(text)
+        return super().convert_p(el, text, parent_tags)
+
+    def convert_hN(self, n, el, text, parent_tags):
+        if "_inline" not in parent_tags:
+            text = re.sub(r"(?<!\S)(#+)\s*$", r"\\\1", text)
+        return super().convert_hN(n, el, text, parent_tags)
+
+    def convert_a(self, el, text, parent_tags):
+        if not text.strip() and el.get("href") and (label := (el.get("aria-label") or "").strip()):
+            text = self.escape(re.sub(r"[ \t\r\n\f]+", " ", label), parent_tags)
+        return super().convert_a(el, text, parent_tags)
 
     def convert_th(self, el, text, parent_tags):
         return super().convert_th(el, text.replace("|", r"\|"), parent_tags)
 
     def convert_td(self, el, text, parent_tags):
         return super().convert_td(el, text.replace("|", r"\|"), parent_tags)
+
+    def convert_code(self, el, text, parent_tags):
+        if "_noformat" in parent_tags or text == text.strip(" "):
+            return super().convert_code(el, text, parent_tags)
+        longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+        delimiter = "`" * (longest + 1)
+        padding = " " if text.strip(" ") else ""
+        return f"{delimiter}{padding}{text}{padding}{delimiter}"
+
+    def convert_br(self, el, text, parent_tags):
+        if "pre" in parent_tags:
+            return "\n"
+        return super().convert_br(el, text, parent_tags)
 
     def convert_pre(self, el, text, parent_tags):
         longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
@@ -78,12 +122,14 @@ def remove_hidden_descendants(node):
 
 def section_payload(main, canonical):
     """Reuse the reading page's cleaned markup and absolute resource URLs."""
-    converter = ReadingMarkdown(heading_style="ATX", bullets="-", escape_underscores=False)
+    converter = ReadingMarkdown(heading_style="ATX", bullets="-")
     sections = {}
     remove_hidden_descendants(main)
     for section in main.select("section.article-section[id]"):
         if not section.find("h2", recursive=False):
             continue
+        if not valid_html_id(section["id"]):
+            raise ValueError(f"Invalid copyable section ID {section['id']!r} on {canonical}")
         if section["id"] in sections:
             raise ValueError(f"Duplicate copyable section ID {section['id']!r} on {canonical}")
         source = canonical + "#" + quote(section["id"], safe="")
@@ -173,7 +219,7 @@ def index_guide(site, edition, path, main, indexes):
     if not title_text:
         return ""
     target = edition / "guide-search.json"
-    if edition not in indexes and target.exists():
+    if edition not in indexes and (target.exists() or target.is_symlink()):
         raise ValueError(f"Generated guide index would overwrite {target.relative_to(site)}")
     route = page_route(edition, path)
     sections = [
@@ -188,7 +234,7 @@ def index_guide(site, edition, path, main, indexes):
 
 def prepare_markdown(site):
     """Convert rendered reading pages, keeping code and resolving resource URLs."""
-    converter = ReadingMarkdown(heading_style="ATX", bullets="-", escape_underscores=False)
+    converter = ReadingMarkdown(heading_style="ATX", bullets="-")
     excluded_tags = {"script", "style", "nav", "button", "svg"}
     flow_classes = {"flow-label", "flow-node", "flow-note"}
 
@@ -210,7 +256,7 @@ def prepare_markdown(site):
         for template in soup.find_all("template"):
             if template.parent is not None:
                 template.decompose()
-        main = soup.find("main", hidden=False)
+        main = soup.select_one("main:not([hidden], [hidden] *)")
         if main is None:
             continue
         for node in main.find_all(excluded):
