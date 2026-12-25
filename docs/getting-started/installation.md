@@ -160,7 +160,15 @@ To test the module from a REA checkout without changing your system, run
 guest with 3 GiB of RAM. It runs setup twice as an ordinary user, starts
 the saved MCP command with an empty tool search path, inspects an ELF file
 and checks that updates stay with Nix. A second user checks the per-user
-launcher. The first run can download the NixOS system and QEMU. Software
+launcher. A third user runs setup through a temporary symlink, removes
+it and runs `nix profile upgrade rea` against a local test flake. The
+saved commands must still work after the upgrade and rollback. The
+guest uses `--impure` to select prebuilt packages from its offline store.
+A normal installation does not need that flag.
+A fourth user removes an XDG profile entry before uninstalling REA.
+The guest checks that rolling back the profile lets `rea uninstall` remove
+the three client registrations while preserving an unrelated server.
+The first run can download the NixOS system and QEMU. Software
 emulation works when KVM is unavailable.
 
 ### Home Manager
@@ -217,6 +225,11 @@ To switch profiles, run setup from the new profile. To remove REA from
 your agents, run `rea uninstall` while the saved launcher still works.
 This removes [REA-owned user registrations and skills](#diagnose-update-and-remove)
 across clients. It leaves the Nix package installed.
+
+If you enabled Nix's `use-xdg-base-directories` setting, the profile
+launcher is under `$XDG_STATE_HOME/nix/profile/bin`. With no custom state
+directory, use `~/.local/state/nix/profile/bin`. Run uninstall from the
+same profile you used for setup.
 
 For a personal installation, check the entry name with `nix profile list`
 and run `nix profile remove rea` if the name is `rea`. For a declarative
@@ -766,7 +779,9 @@ settings file `rea.json` in place and can run when it is malformed. Purging
 removes REA's legacy cache and state under
 `~/.rea`, the default Kuna cache (`~/Library/Caches/rea/kuna` on macOS or
 `${XDG_CACHE_HOME:-~/.cache}/rea/kuna` on Linux), the macOS process-inspection
-helper cache (`~/Library/Caches/rea/process-helper`), and Linux Hopper release
+helper cache (`~/Library/Caches/rea/process-helper`), the compiled Ghidra bridge
+(`~/Library/Caches/rea/ghidra-bridge` on macOS or
+`${XDG_CACHE_HOME:-~/.cache}/rea/ghidra-bridge` on Linux), and Linux Hopper release
 archives under `${XDG_CACHE_HOME:-~/.cache}/rea/hopper-releases`. Other cache
 namespaces remain intact. A caller-selected `REA_KUNA_CACHE_DIR` is retained
 and reported because REA cannot establish ownership of its entire contents.
@@ -2310,7 +2325,8 @@ export REA_GHIDRA_DISABLED_ANALYZERS="Objective-C Message Analyzer"
 ```
 
 The value is a comma-separated list of exact Ghidra analyzer names. A pre-script
-disables each name before auto-analysis, the analysis profile records the
+disables each name before analysis seeds are applied and before auto-analysis, so
+seeded functions do not run it either. The analysis profile records the
 override in `analyzer_preset` (for example
 `ghidra-default+disabled:Objective-C Message Analyzer`), and a session fails to
 open when its committed profile and the setting differ. A name starts with an
@@ -2432,7 +2448,8 @@ The Linux/macOS launch sets `-XX:ParallelGCThreads=2` and
 `-XX:CICompilerCount=2`; the supported Windows headless script also sets these
 counts. These constrain particular JVM thread pools, not all analysis threads
 or CPU usage. REA does not pass Ghidra's `-max-cpu` option or expose a general
-Ghidra CPU limit. When needed, apply host CPU affinity and scheduling controls
+Ghidra CPU limit. For MIPS programs it sets one analysis thread to
+[keep results repeatable](../providers/ghidra-mips.md#repeatable-results). When needed, apply host CPU affinity and scheduling controls
 to the REA process and verify the resulting JVM's affinity. Select CPUs allowed
 on the host; do not assume CPU numbers from another machine are valid.
 
