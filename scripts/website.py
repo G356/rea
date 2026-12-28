@@ -633,6 +633,27 @@ class PageMetadata(HeadTitleParser):
             )
 
 
+class BodyStarted(Exception):
+    pass
+
+
+class HeadOnlyMetadata(PageMetadata):
+    """Read head fields and their insertion point without walking the body."""
+
+    def __init__(self, source, *, finalize):
+        super().__init__()
+        try:
+            self.feed(source)
+            if finalize:
+                self.close()
+        except BodyStarted:
+            pass
+
+    def _start_body(self):
+        super()._start_body()
+        raise BodyStarted
+
+
 def guide_edition(site, path, language):
     parts = path.parent.relative_to(site).parts
     language = (language or "").lower()
@@ -863,9 +884,28 @@ def new_page(root, route, title, description):
     return path
 
 
-def run_script(root, name, arguments=()):
+def script_command(root, name, arguments=()):
     """Use the active Python environment for the existing preparation and checks."""
-    subprocess.run([sys.executable, str(root / "scripts" / name), *arguments], cwd=root, check=True)
+    return [sys.executable, str(root / "scripts" / name), *arguments]
+
+
+def run_script(root, name, arguments=()):
+    subprocess.run(script_command(root, name, arguments), cwd=root, check=True)
+
+
+def check_prepared_site(root):
+    """Overlap the two readers, keeping verifier failures first."""
+    regressions = subprocess.Popen(script_command(root, "test-website.py"), cwd=root)
+    try:
+        verification = subprocess.run(script_command(root, "verify-website.py"), cwd=root)
+        status = regressions.wait()
+    except BaseException:
+        regressions.kill()
+        regressions.wait()
+        raise
+    verification.check_returncode()
+    if status:
+        raise subprocess.CalledProcessError(status, regressions.args)
 
 
 def preview_handler(site, prefix):
@@ -949,7 +989,9 @@ def main():
             refresh_contributors(root)
         elif args.command == "check":
             sync_pages(root, check=True)
-            for name in ("prepare-website.py", "verify-website.py", "test-website.py", "test-website-agents.py", "test-website-files.py", "test-website-head.py", "test-website-links.py"):
+            run_script(root, "prepare-website.py")
+            check_prepared_site(root)
+            for name in ("test-website-agents.py", "test-website-files.py", "test-website-head.py", "test-website-links.py"):
                 run_script(root, name)
             subprocess.run(
                 [
