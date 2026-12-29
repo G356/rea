@@ -1,5 +1,6 @@
 import { matchesGlob } from "node:path";
 import { verifiedCommentRemovals } from "./comment-removals.mjs";
+import { CI_WORKFLOW, verifiedWorkflowSteps } from "./workflow-steps.mjs";
 import { isLivingProsePath } from "../lib/docs-facts.mjs";
 import {
   mayGateTestToDarwin,
@@ -11,18 +12,27 @@ import {
   AUTOMATIC_VERIFIERS,
   CI_LANES,
   FULL_COVERAGE_REPORT_INPUTS,
+  JOB_TIMINGS,
   PR_CI_HEALTH_INPUTS,
   SHARED_BOUNDARY,
+  STATIC_REPORT_INPUTS,
+  TEST_REPORT_INPUTS,
   TIMING_BATCH_REPORT_INPUTS,
 } from "./lanes.mjs";
 import {
   CACHE_RETENTION_SCRIPT,
   CACHE_RETENTION_WORKFLOW,
+  CHANGE_PLAN_INPUTS,
+  CI_TEST_DOCS,
   LANE_PATHS,
   PLATFORM_GATE_INPUTS,
+  SQLITE_TEST_INPUTS,
+  TEST_OWNERS,
+  TEST_REFERENCES,
 } from "./scopes.mjs";
 import {
   SELECTION_CAP,
+  isNixCheckInput,
   isTestHelperModule,
   planTestSelection,
   testShards,
@@ -53,7 +63,11 @@ const FIXTURE_SOURCES = [
 ];
 const CI_ROUTING_SCRIPTS = new Set([
   LANE_PATHS,
+  TEST_OWNERS,
+  TEST_REFERENCES,
   "scripts/ci/test-selection.mjs",
+  "scripts/ci/test-selection.d.mts",
+  ...CHANGE_PLAN_INPUTS,
   ...PLATFORM_GATE_INPUTS,
   CACHE_RETENTION_SCRIPT,
 ]);
@@ -65,18 +79,16 @@ const PORTABLE_CI_REPORTERS = new Set([
   "scripts/ci/test-blob-reporter.mjs",
   "scripts/ci/github-api.d.mts",
   "scripts/ci/github-api.mjs",
-  "scripts/ci/job-timings.mjs",
+  JOB_TIMINGS,
   "scripts/ci/junit-reporter.mjs",
   ...PR_CI_HEALTH_INPUTS,
   "scripts/ci/summary-text.mjs",
   "scripts/ci/test-progress-reporter.mjs",
-  "scripts/ci/test-report.mjs",
   "scripts/ci/test-timing-reporter.mjs",
-  "scripts/ci/test-history.mjs",
+  ...TEST_REPORT_INPUTS,
 ]);
 const STATIC_CODE_ONLY_INPUTS = [
-  "scripts/ci/duplicate-report-path.mjs",
-  "scripts/ci/static-check-report.mjs",
+  ...STATIC_REPORT_INPUTS,
   "scripts/ci/static-task-context.d.mts",
   "scripts/ci/static-task-context.mjs",
   "scripts/lib/module-layers.baseline.json",
@@ -357,6 +369,7 @@ export function planChanges(request, repository) {
   const listCheckedOutFiles = () =>
     (checkedOutFiles ??= repository.listFiles("HEAD", []));
   const snapshot = testSelectionSnapshot(repository, listCheckedOutFiles);
+  const nixChecks = [];
   const classifyFile = (file, base, head, routingOnly) => {
     for (const [owner, { paths, earlyAll, earlyInputs = [] }] of Object.entries(
       CI_LANES,
@@ -445,7 +458,7 @@ export function planChanges(request, repository) {
       selected.workflows = true;
       if (GUARDED_WORKFLOWS.has(file) || file.startsWith(".github/codeql/"))
         selected.code = true;
-      if (file !== ".github/workflows/ci.yml") return;
+      if (file !== CI_WORKFLOW) return;
     }
     if (file.startsWith("website/public/examples/notes-electron/"))
       selected.code = true;
@@ -469,12 +482,15 @@ export function planChanges(request, repository) {
     ) {
       selected.runtime = true;
       selected.docs = true;
+    } else if (fastPullRequest && isNixCheckInput(file)) {
+      nixChecks.push(file);
     } else {
       selectRuntime(`Unclassified input: ${file}`);
     }
   };
   let files = [];
   let commentsOnly = false;
+  let workflowStepsOnly = false;
   if (tier === "reused") {
     reasons.push(
       "Recent exact-SHA qualification reused; no fresh provider observation",
@@ -529,11 +545,20 @@ export function planChanges(request, repository) {
               snapshot.has(path) &&
               (CI_ROUTING_SCRIPTS.has(path) ||
                 path === CACHE_RETENTION_WORKFLOW ||
-                path === "CHANGELOG.md" ||
-                path === "docs/development/testing.md" ||
+                CI_TEST_DOCS.has(path) ||
                 isTestFileExcludedFromBuild(path)),
           );
         for (const file of files) classifyFile(file, base, head, routingOnly);
+        if (
+          fastPullRequest &&
+          request.workflowMerge &&
+          files.includes(CI_WORKFLOW)
+        )
+          workflowStepsOnly = verifiedWorkflowSteps(repository, request, {
+            base,
+            files,
+            packageChecks: selected.package,
+          });
       }
     }
     if (event === "schedule") selected.code = true;
@@ -545,8 +570,11 @@ export function planChanges(request, repository) {
     tier,
     code: selected.code,
     packageChecks: selected.package,
+    workflowStepsOnly,
     snapshot,
   });
+  if (testSelection.mode !== "selected")
+    for (const file of nixChecks) selectRuntime(`Unclassified input: ${file}`);
   const changedTests = commentsOnly
     ? new Map()
     : readChangedTests(repository, request.head, files);
@@ -607,9 +635,12 @@ export function planChanges(request, repository) {
     fastPullRequest && appleCandidates.length <= SELECTION_CAP
       ? appleCandidates
       : [];
+  const selectApplePackagedTests =
+    selected.apple && selectedTestInputsOnly && !selectedTestsOnly;
+  const gatedSelection =
+    appleTestFiles.length > 0 && testSelection.mode === "selected";
   const ghidraTestGate =
-    appleTestFiles.length > 0 &&
-    testSelection.mode === "selected" &&
+    gatedSelection &&
     files.some(isGhidraSource) &&
     files.every(
       (path) =>
@@ -636,6 +667,9 @@ export function planChanges(request, repository) {
       : [];
   return {
     ...selected,
+    sqlite: selectedTestsOnly
+      ? files.some((path) => matchesAny(path, SQLITE_TEST_INPUTS))
+      : selected.sqlite,
     tier,
     matrix,
     files,
@@ -650,11 +684,12 @@ export function planChanges(request, repository) {
         files.every(isTestFileExcludedFromBuild)
       ),
     appleTestFiles,
+    selectApplePackagedTests,
     appleSuites:
-      selected.apple && selectedTestsOnly
+      (selected.apple && selectedTestsOnly) ||
+      (gatedSelection && nixChecks.length > 0)
         ? ["selected"]
-        : ghidraTestGate ||
-            (selectedTestInputsOnly && appleTestFiles.length > 0)
+        : ghidraTestGate || selectApplePackagedTests
           ? ["tests"]
           : ["tests", "formats"],
     windowsTestFiles,
